@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>BG05 50mm E-Badge — Web Bluetooth Uploader</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #090d16; color: #f8fafc; display: flex; flex-direction: column;
+      align-items: center; padding: 24px 16px; gap: 14px;
+    }
+    h1 { margin: 0; font-size: 20px; color: #38bdf8; }
+    p { margin: 0; font-size: 13px; color: #94a3b8; text-align: center; max-width: 360px; }
+    canvas { width: 240px; height: 240px; border-radius: 50%; background: #000; box-shadow: 0 0 24px rgba(56,189,248,.28); }
+    .controls { display: flex; flex-direction: column; gap: 10px; width: 100%; max-width: 320px; }
+    input[type="file"], input[type="number"] {
+      padding: 10px; border-radius: 10px; border: 1px solid #334155; background: #0f172a; color: #fff;
+    }
+    button {
+      padding: 14px; border: 0; border-radius: 12px; font-size: 15px; font-weight: 700; cursor: pointer;
+      background: linear-gradient(135deg, #2563eb, #06b6d4); color: #fff;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    #log {
+      width: 100%; max-width: 320px; min-height: 44px; padding: 10px 12px; border-radius: 10px;
+      background: #0f172a; border: 1px solid #1e293b; font-family: ui-monospace, monospace; font-size: 12px;
+      color: #cbd5e1; white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <h1>BG05 E-Badge Web Uploader</h1>
+  <p>Push any image directly to your 240×240 BG05 / LJ733 round LCD badge over Web Bluetooth (Chrome desktop/Android, or Bluefy on iOS). Unplug USB before uploading.</p>
+
+  <canvas id="preview" width="240" height="240"></canvas>
+
+  <div class="controls">
+    <input id="fileInput" type="file" accept="image/*" />
+    <input id="watchId" type="number" value="1001" min="1" max="99999" title="Watch / Slot ID" />
+    <button id="pushBtn" disabled>Connect BG05 &amp; Push Image</button>
+  </div>
+  <div id="log">Select an image to preview &amp; push.</div>
+
+  <script>
+    const DG01_SVC = '7e400001-b5a3-f393-e0a9-e50e24dcca9d';
+    const DG01_TX  = '7e400002-b5a3-f393-e0a9-e50e24dcca9d';
+    const DG01_RX  = '7e400003-b5a3-f393-e0a9-e50e24dcca9d';
+
+    const canvas = document.getElementById('preview');
+    const ctx = canvas.getContext('2d');
+    const fileInput = document.getElementById('fileInput');
+    const watchIdInput = document.getElementById('watchId');
+    const pushBtn = document.getElementById('pushBtn');
+    const logEl = document.getElementById('log');
+    const log = (m) => { logEl.textContent = m; };
+
+    fileInput.addEventListener('change', (ev) => {
+      const file = ev.target.files?.[0];
+      if (!file) return;
+      const img = new Image();
+      img.onload = () => {
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, 240, 240);
+        const scale = Math.max(240 / img.width, 240 / img.height);
+        const w = img.width * scale, h = img.height * scale;
+        ctx.drawImage(img, (240 - w) / 2, (240 - h) / 2, w, h);
+        pushBtn.disabled = false;
+        log(`Ready: ${file.name} (240x240 preview)`);
+      };
+      img.src = URL.createObjectURL(file);
+    });
+
+    const u16be = (n) => [(n >> 8) & 0xff, n & 0xff];
+    const u32be = (n) => [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+    const sumBytes = (a) => { let s = 0; for (let i = 0; i < a.length; i++) s = (s + a[i]) >>> 0; return s; };
+
+    function getProtocol(cmd, sub, pl) {
+      const out = new Uint8Array(8 + pl.length);
+      const flen = (5 + pl.length) & 0xffff;
+      out.set([0xcd, (flen >> 8) & 0xff, flen & 0xff, cmd, 1, sub, (pl.length >> 8) & 0xff, pl.length & 0xff], 0);
+      out.set(pl, 8);
+      return out;
+    }
+
+    async function writeFrag(tx, data, frag = 180, gap = 10) {
+      for (let i = 0; i < data.length; i += frag) {
+        await tx.writeValueWithoutResponse(data.slice(i, i + frag));
+        if (i + frag < data.length) await new Promise(r => setTimeout(r, gap));
+      }
+    }
+
+    pushBtn.addEventListener('click', async () => {
+      if (!navigator.bluetooth) { log('Web Bluetooth not supported in this browser.'); return; }
+      pushBtn.disabled = true;
+      try {
+        const wid = parseInt(watchIdInput.value, 10) || 1001;
+        const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', 0.85));
+        const jpg = new Uint8Array(await blob.arrayBuffer());
+        const payload = new Uint8Array(4 + jpg.length);
+        payload.set(u32be(jpg.length), 0);
+        payload.set(jpg, 4);
+
+        const dev = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: 'BG' }, { namePrefix: 'DG' }, { services: [DG01_SVC] }],
+          optionalServices: [DG01_SVC]
+        });
+        const srv = await dev.gatt.connect();
+        const svc = await srv.getPrimaryService(DG01_SVC);
+        const tx = await svc.getCharacteristic(DG01_TX);
+        const rx = await svc.getCharacteristic(DG01_RX);
+
+        let rxBuf = [], ackRes = null;
+        const waitAck = (ms = 6000) => new Promise((res, rej) => {
+          const t = setTimeout(() => { ackRes = null; rej(new Error('ACK timeout')); }, ms);
+          ackRes = (v) => { clearTimeout(t); ackRes = null; res(v); };
+        });
+
+        await rx.startNotifications();
+        rx.addEventListener('characteristicvaluechanged', (ev) => {
+          rxBuf.push(...new Uint8Array(ev.target.value.buffer));
+          while (rxBuf.length >= 3) {
+            if (rxBuf[0] !== 0xcd) { rxBuf.shift(); continue; }
+            const need = ((rxBuf[1] << 8) | rxBuf[2]) + 3;
+            if (rxBuf.length < need) break;
+            const pkt = rxBuf.splice(0, need);
+            if (pkt.length >= 12 && (pkt[3] === 32 || pkt[3] === 31) && (pkt[5] === 1 || pkt[5] === 2)) {
+              const st = ((pkt[8] << 24) | (pkt[9] << 16) | (pkt[10] << 8) | pkt[11]) >> 0;
+              if (ackRes) ackRes(st);
+            }
+          }
+        });
+
+        const startPl = new Uint8Array([...u32be(wid), 2, 0x08, 0, 0, 0, ...u32be(payload.length), 0, 0, 0, 0]);
+        let p = waitAck();
+        await writeFrag(tx, getProtocol(31, 2, startPl));
+        const st = await p;
+        if (st >= 100000000 && st < 200000000) throw new Error(`Out of flash space: need ${st - 100000000} more bytes.`);
+        if (st < 1000) throw new Error(`Badge refused upload (code ${st} — unplug charger or charge >25%).`);
+
+        const total = Math.ceil(payload.length / 5000);
+        for (let seq = 1; seq <= total; seq++) {
+          const sl = payload.slice((seq - 1) * 5000, seq * 5000);
+          const body = new Uint8Array(2 + sl.length);
+          body.set(u16be(seq), 0);
+          body.set(sl, 2);
+          const full = new Uint8Array(body.length + 4);
+          full.set(body, 0);
+          full.set(u32be(sumBytes(body)), body.length);
+          p = waitAck();
+          await writeFrag(tx, getProtocol(31, 1, full));
+          await p;
+          log(`Uploading: ${seq}/${total} (${Math.round(seq * 100 / total)}%)`);
+        }
+
+        p = waitAck();
+        await writeFrag(tx, getProtocol(31, 3, new Uint8Array(u32be(sumBytes(payload)))));
+        const fin = await p;
+        await writeFrag(tx, getProtocol(31, 5, new Uint8Array(u32be(wid))));
+        log(`Done! Finish ACK=${fin}. Focused watch_id=${wid}.`);
+        dev.gatt.disconnect();
+      } catch (e) {
+        log(`Error: ${e.message || e}`);
+      } finally {
+        pushBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
