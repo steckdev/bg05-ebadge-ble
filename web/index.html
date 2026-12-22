@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
   <title>BG05 50mm E-Badge — Web Bluetooth Uploader</title>
+  <script src="https://cdn.jsdelivr.net/npm/jpeg-js@0.4.4/lib/encoder.js"></script>
   <style>
     :root { color-scheme: dark; }
     body {
@@ -96,8 +97,13 @@
       pushBtn.disabled = true;
       try {
         const wid = parseInt(watchIdInput.value, 10) || 1001;
-        const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', 0.85));
-        const jpg = new Uint8Array(await blob.arrayBuffer());
+        let jpg;
+        if (window['jpeg-js'] && window['jpeg-js'].encode) {
+          jpg = new Uint8Array(window['jpeg-js'].encode(ctx.getImageData(0, 0, 240, 240), 82).data);
+        } else {
+          const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', 0.85));
+          jpg = new Uint8Array(await blob.arrayBuffer());
+        }
         const payload = new Uint8Array(4 + jpg.length);
         payload.set(u32be(jpg.length), 0);
         payload.set(jpg, 4);
