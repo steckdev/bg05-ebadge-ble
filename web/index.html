@@ -103,7 +103,7 @@
         payload.set(jpg, 4);
 
         const dev = await navigator.bluetooth.requestDevice({
-          filters: [{ namePrefix: 'BG' }, { namePrefix: 'DG' }, { services: [DG01_SVC] }],
+          acceptAllDevices: true,
           optionalServices: [DG01_SVC]
         });
         const srv = await dev.gatt.connect();
